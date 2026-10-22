@@ -21,7 +21,9 @@ $Script:ModSrc     = Join-Path $Script:Root 'dlssg_for_sm86-main'
 $Script:BackupRoot = Join-Path $Script:Root 'backups'
 $Script:StateFile  = Join-Path $Script:Root 'launcher-state.json'
 $Script:LogFile    = Join-Path $Script:Root 'launcher.log'
-$Script:ModZipUrl  = 'https://codeload.github.com/sdli1995/dlssg_for_sm86/zip/refs/heads/main'
+$Script:ModZipUrl    = 'https://codeload.github.com/sdli1995/dlssg_for_sm86/zip/refs/heads/main'  # legacy fallback
+$Script:ModReleaseApi = 'https://api.github.com/repos/sdli1995/dlssg_for_sm86/releases/latest'   # 0.4.0+ ships the runtime only in the release asset
+$Script:ModRuntimeDir = 'dlssg_sm86'   # 0.4.0+ runtime/backend/kernels directory; must be installed beside version.dll
 
 # version.dll lives in the mod root, the rest in altnative\
 $Script:ProxyNames = @('version.dll', 'dxgi.dll', 'd3d12.dll', 'dbghelp.dll', 'winmm.dll', 'dinput8.dll')
@@ -768,31 +770,60 @@ function Get-ProxySourcePath {
 }
 
 function Test-ModSource {
+    # 0.4.0+ needs both version.dll AND the runtime directory (version.dll alone does nothing).
     if (-not (Test-Path -LiteralPath (Join-Path $Script:ModSrc 'version.dll'))) { return $false }
     return $true
 }
 
+function Get-ModReleaseAsset {
+    # Returns the download URL of the latest release's x64 zip asset, or $null.
+    try {
+        $hdr = @{ 'User-Agent' = 'dlssg-launcher'; 'Accept' = 'application/vnd.github+json' }
+        $rel = Invoke-RestMethod -Uri $Script:ModReleaseApi -Headers $hdr -TimeoutSec 60
+        $asset = @($rel.assets | Where-Object { $_.name -match '\.zip$' -and $_.name -match 'x64|release' } | Select-Object -First 1)
+        if ($asset.Count -eq 0) { $asset = @($rel.assets | Where-Object { $_.name -match '\.zip$' } | Select-Object -First 1) }
+        if ($asset.Count -gt 0) { return [pscustomobject]@{ Url = $asset[0].browser_download_url; Tag = $rel.tag_name; Size = $asset[0].size } }
+    } catch { Write-Log ('release lookup failed: {0}' -f $_.Exception.Message) 'warn' }
+    return $null
+}
+
 function Update-ModSource {
-    Write-Log 'downloading latest mod package from GitHub'
     $zip = Join-Path $env:TEMP ('dlssg_sm86_{0}.zip' -f (Get-Date -Format 'yyyyMMddHHmmss'))
     $tmp = Join-Path $env:TEMP ('dlssg_sm86_x_{0}' -f (Get-Date -Format 'yyyyMMddHHmmss'))
     try {
         $old = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
-        Invoke-WebRequest -Uri $Script:ModZipUrl -OutFile $zip -UseBasicParsing -TimeoutSec 600
+
+        # 0.4.0+: the working runtime lives only in the release asset, not the git source.
+        $asset = Get-ModReleaseAsset
+        $flat = $false
+        if ($asset) {
+            Write-Log ('downloading release {0} ({1:N0} MB) from GitHub' -f $asset.Tag, ($asset.Size / 1MB))
+            Invoke-WebRequest -Uri $asset.Url -OutFile $zip -UseBasicParsing -TimeoutSec 900
+            $flat = $true   # release zips extract flat (version.dll at the top level)
+        } else {
+            Write-Log 'release lookup unavailable, falling back to source zip' 'warn'
+            Invoke-WebRequest -Uri $Script:ModZipUrl -OutFile $zip -UseBasicParsing -TimeoutSec 600
+        }
         $ProgressPreference = $old
         Write-Log ('downloaded {0:N1} MB' -f ((Get-Item -LiteralPath $zip).Length / 1MB))
 
         Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
-        $inner = @(Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -First 1)
-        if ($inner.Count -eq 0) { throw 'archive layout unexpected' }
+        # locate the folder that actually holds version.dll (flat release vs inner source folder)
+        $srcDir = $tmp
+        if (-not (Test-Path -LiteralPath (Join-Path $srcDir 'version.dll'))) {
+            $found = @(Get-ChildItem -LiteralPath $tmp -Recurse -Depth 2 -File -Filter 'version.dll' -ErrorAction SilentlyContinue | Select-Object -First 1)
+            if ($found.Count -eq 0) { throw 'version.dll not found in downloaded package' }
+            $srcDir = Split-Path -Parent $found[0].FullName
+        }
 
         if (Test-Path -LiteralPath $Script:ModSrc) {
             $keep = '{0}.old_{1}' -f $Script:ModSrc, (Get-Date -Format 'yyyyMMdd-HHmmss')
             Move-Item -LiteralPath $Script:ModSrc -Destination $keep
             Write-Log ('previous package moved to {0}' -f (Split-Path -Leaf $keep))
         }
-        Move-Item -LiteralPath $inner[0].FullName -Destination $Script:ModSrc
-        Write-Log 'mod package updated'
+        Move-Item -LiteralPath $srcDir -Destination $Script:ModSrc
+        $hasRuntime = Test-Path -LiteralPath (Join-Path $Script:ModSrc $Script:ModRuntimeDir)
+        Write-Log ('mod package updated to {0} (runtime dir: {1})' -f (Get-ModVersion), $(if ($hasRuntime) { 'present' } else { 'MISSING - 0.4.0 needs it' }))
         return $true
     } catch {
         Write-Log ('download failed: {0}' -f $_.Exception.Message) 'error'
@@ -814,8 +845,8 @@ function Get-ModVersion {
 # ---------------------------------------------------------------- ini
 
 function New-ModIni {
-    # dlssg_for_sm86 0.3.x factory schema. RTX 20/30 auto-detect the kernel family,
-    # so Router/KernelImage are no longer written (they are advanced auto keys).
+    # dlssg_for_sm86 0.4.x factory schema. Optimized/Preset moved to [DLSSG];
+    # [FrameGeneration] gained Engine. RTX 20/30 auto-detect the kernel family.
     param([int]$Optimized, [int]$MaxGeneratedFrames, [string]$Preset, [int]$LogLevel)
     return @"
 ; DLSSG SM86 $(Get-ModVersion). Restart the game after changing this file.
@@ -825,16 +856,24 @@ function New-ModIni {
 Enabled=1
 
 [FrameGeneration]
-; 1 = optimized kernels (recommended, output bit-identical to stock); 0 = stock numerics.
-Optimized=$Optimized
-; Multiplier ceiling: 1=2X, 2=3X, 3=4X (default), 4=5X, 5=6X. 5/6X need the 310.9 build
-; and a game whose plugin supports Dynamic MFG. The game requests the actual count.
+; Frame-gen engine. DLSS = NVIDIA DLSS-G (this project's core feature).
+Engine=DLSS
+; Multiplier ceiling: 1=2X, 2=3X, 3=4X (default), 4=5X, 5=6X. 5/6X need a game whose
+; plugin supports Dynamic MFG; the game requests the actual count within this.
 MaxGeneratedFrames=$MaxGeneratedFrames
 
-[Compatibility]
-; DLSS-G UI recomposition preset (310.9 build). Auto = game/driver decides (default).
-; A = force off. B = force on (only where the game supplies a HUD-less image + UI plane).
+[DLSSG]
+; Kernels: 2 = optimized+ (factory, adds lossy image kernels, no visible difference);
+; 1 = optimized (bit-identical to stock); 0 = stock numerics.
+Optimized=$Optimized
+; DLSS-G preset. Auto = game/driver decides (default). A = UI recomposition off.
+; B = force it on (only where the game supplies a HUD-less image + UI plane).
+; C = FG Lite (about -30..-46% GPU time per generated frame, slightly lower quality).
 Preset=$Preset
+
+[XeSSFG]
+FlowResolution=Middle
+UseHudless=1
 
 [Logging]
 ; 0=off, 1=errors, 2=config/capability, 3=kernel/eval traces.
@@ -843,13 +882,17 @@ Directory=dlssg_sm86\logs
 
 [Runtime]
 Mode=Bundled
-CacheDirectory=
+
+[SuperResolution]
+; On = use this project's INT8 SR kernels for preset L/M modes (release-package files
+; required). Off by default; no preset is changed either way.
+Mode=Off
 "@
 }
 
 function Read-ModIni {
     param([string]$Path)
-    $vals = @{ Optimized = 1; MaxGeneratedFrames = 3; Preset = 'Auto'; Level = 1 }
+    $vals = @{ Optimized = 2; MaxGeneratedFrames = 3; Preset = 'Auto'; Level = 1 }
     if (-not (Test-Path -LiteralPath $Path)) { return $vals }
     foreach ($line in (Get-Content -LiteralPath $Path)) {
         if ($line -match '^\s*;') { continue }
@@ -1252,6 +1295,26 @@ function Install-Mod {
         Copy-Item -LiteralPath $src -Destination (Join-Path $modDir $Proxy) -Force
         Write-Log ('  wrote {0}' -f $Proxy)
 
+        # 0.4.0+: the runtime, backend and kernel packs live in the dlssg_sm86\ directory.
+        # Copying only the proxy DLL does nothing, so install the whole directory too.
+        $runtimeSrc = Join-Path $Script:ModSrc $Script:ModRuntimeDir
+        if (Test-Path -LiteralPath $runtimeSrc) {
+            $runtimeDst = Join-Path $modDir $Script:ModRuntimeDir
+            if (Test-Path -LiteralPath $runtimeDst) {
+                # keep any existing logs subfolder, replace the runtime packs
+                foreach ($sub in @(Get-ChildItem -LiteralPath $runtimeDst -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'logs' })) {
+                    Remove-Item -LiteralPath $sub.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                Get-ChildItem -LiteralPath $runtimeSrc -Force | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $runtimeDst -Recurse -Force }
+            } else {
+                Copy-Item -LiteralPath $runtimeSrc -Destination $runtimeDst -Recurse -Force
+            }
+            $rc = @(Get-ChildItem -LiteralPath $runtimeDst -Recurse -File -ErrorAction SilentlyContinue).Count
+            Write-Log ('  wrote {0}\ runtime directory ({1} files)' -f $Script:ModRuntimeDir, $rc)
+        } else {
+            Write-Log ('  WARNING: no {0}\ runtime dir in the package; 0.4.0 needs it. Run "Update mod".' -f $Script:ModRuntimeDir) 'warn'
+        }
+
         $ini = New-ModIni -Optimized $IniValues.Optimized -MaxGeneratedFrames $IniValues.MaxGeneratedFrames `
                           -Preset $IniValues.Preset -LogLevel $IniValues.Level
         $ini | Set-Content -LiteralPath (Join-Path $modDir $Script:IniName) -Encoding ascii
@@ -1307,8 +1370,8 @@ function Uninstall-Mod {
         $iniPath = Join-Path $modDir $Script:IniName
         if (Test-Path -LiteralPath $iniPath) { Remove-Item -LiteralPath $iniPath -Force; $removed.Add($Script:IniName); Write-Log ('  removed {0}' -f $Script:IniName) }
 
-        $logDir = Join-Path $modDir 'dlssg_sm86'
-        if (Test-Path -LiteralPath $logDir) { Remove-Item -LiteralPath $logDir -Recurse -Force; Write-Log '  removed dlssg_sm86 log folder' }
+        $logDir = Join-Path $modDir $Script:ModRuntimeDir
+        if (Test-Path -LiteralPath $logDir) { Remove-Item -LiteralPath $logDir -Recurse -Force; Write-Log ('  removed {0}\ runtime/log directory' -f $Script:ModRuntimeDir) }
 
         # put back anything we displaced (proxy/ini in the mod folder)
         if ($info.BackupDir -and (Test-Path -LiteralPath $info.BackupDir)) {
@@ -1421,10 +1484,10 @@ $cboProxy = New-PanelCombo -Y 28 -Items $Script:ProxyNames
 $cboFrames = New-PanelCombo -Y 60 -Items @('1 - up to 2X', '2 - up to 3X', '3 - up to 4X (default)', '4 - up to 5X', '5 - up to 6X')
 
 [void](New-PanelLabel -Text 'Kernels' -Y 92)
-$cboRouter = New-PanelCombo -Y 92 -Items @('1 - optimized (default)', '0 - stock')
+$cboRouter = New-PanelCombo -Y 92 -Items @('2 - optimized+ (default)', '1 - optimized', '0 - stock')
 
-[void](New-PanelLabel -Text 'UI preset' -Y 124)
-$cboKernel = New-PanelCombo -Y 124 -Items @('Auto (default)', 'A - UI recomposition off', 'B - UI recomposition on')
+[void](New-PanelLabel -Text 'DLSS-G preset' -Y 124)
+$cboKernel = New-PanelCombo -Y 124 -Items @('Auto (default)', 'A - UI recomposition off', 'B - UI recomposition on', 'C - FG Lite (faster)')
 
 [void](New-PanelLabel -Text 'Logging' -Y 188)
 $cboLog = New-PanelCombo -Y 188 -Items @('0 - off', '1 - errors (default)', '2 - diagnostics', '3 - verbose')
@@ -1591,8 +1654,8 @@ function Update-DetailPanel {
 
     $ini = Read-ModIni -Path (Join-Path (Get-ModInstallDir -Game $g) $Script:IniName)
     $cboFrames.SelectedIndex = [Math]::Min([Math]::Max($ini.MaxGeneratedFrames - 1, 0), 4)   # 2X..6X
-    $cboRouter.SelectedIndex = if ($ini.Optimized -eq 0) { 1 } else { 0 }                    # optimized / stock
-    $cboKernel.SelectedIndex = switch ("$($ini.Preset)".ToUpper()) { 'A' { 1 } 'B' { 2 } default { 0 } }
+    $cboRouter.SelectedIndex = switch ([int]$ini.Optimized) { 2 { 0 } 1 { 1 } 0 { 2 } default { 0 } }   # 2/1/0
+    $cboKernel.SelectedIndex = switch ("$($ini.Preset)".ToUpper()) { 'A' { 1 } 'B' { 2 } 'C' { 3 } default { 0 } }
     $cboLog.SelectedIndex    = [Math]::Min([Math]::Max($ini.Level, 0), 3)
 
     $exeName = if ($g.RenderExe) { Split-Path -Leaf $g.RenderExe } else { '(none found)' }
@@ -1637,9 +1700,10 @@ function Update-DetailPanel {
 }
 
 function Get-UiIniValues {
-    $preset = switch ($cboKernel.SelectedIndex) { 1 { 'A' } 2 { 'B' } default { 'Auto' } }
+    $preset = switch ($cboKernel.SelectedIndex) { 1 { 'A' } 2 { 'B' } 3 { 'C' } default { 'Auto' } }
+    $opt    = switch ($cboRouter.SelectedIndex) { 0 { 2 } 1 { 1 } 2 { 0 } default { 2 } }
     return [ordered]@{
-        Optimized          = if ($cboRouter.SelectedIndex -eq 1) { 0 } else { 1 }
+        Optimized          = $opt
         MaxGeneratedFrames = [int]([string]$cboFrames.SelectedItem).Substring(0, 1)
         Preset             = $preset
         Level              = [int]([string]$cboLog.SelectedItem).Substring(0, 1)
@@ -1850,8 +1914,8 @@ $btnInstall.Add_Click({
 
     $vals = Get-UiIniValues
     $multLabel = @('2X','3X','4X','5X','6X')[[Math]::Min([Math]::Max($vals.MaxGeneratedFrames - 1, 0), 4)]
-    if ($vals.MaxGeneratedFrames -ge 4 -and (Get-ModVersion) -notmatch '^0\.3') {
-        if (-not (Confirm-Action ("5X/6X needs the mod's 310.9 build (v0.3.x). Your package looks older, so this may fall back to 4X.`n`nUpdate the mod first (Update mod button), or continue anyway?") '6X needs 310.9')) { return }
+    if ($vals.MaxGeneratedFrames -ge 4 -and (Get-ModVersion) -notmatch '^0\.(3|4|5|6|7|8|9)') {
+        if (-not (Confirm-Action ("5X/6X needs a recent mod build (v0.3.x or newer). Your package looks older, so this may fall back to 4X.`n`nUpdate the mod first (Update mod button), or continue anyway?") '6X needs a newer build')) { return }
     }
 
     # Work out where the proxy must go (next to the render exe) and let the user confirm
