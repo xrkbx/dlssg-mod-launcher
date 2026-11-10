@@ -863,17 +863,17 @@ Engine=DLSS
 MaxGeneratedFrames=$MaxGeneratedFrames
 
 [DLSSG]
-; Kernels: 2 = optimized+ (factory, adds lossy image kernels, no visible difference);
-; 1 = optimized (bit-identical to stock); 0 = stock numerics.
+; Kernels: 1 = optimized (factory, bit-identical to stock); 2 = optimized+ (adds lossy
+; image kernels, no visible difference); 0 = stock numerics.
 Optimized=$Optimized
-; DLSS-G preset. Auto = game/driver decides (default). A = UI recomposition off.
+; DLSS-G preset (A / B / C; factory A). A = UI recomposition off.
 ; B = force it on (only where the game supplies a HUD-less image + UI plane).
 ; C = FG Lite (about -30..-46% GPU time per generated frame, slightly lower quality).
 Preset=$Preset
 
 [XeSSFG]
 FlowResolution=Middle
-UseHudless=1
+UseHudless=Auto
 
 [Logging]
 ; 0=off, 1=errors, 2=config/capability, 3=kernel/eval traces.
@@ -892,7 +892,7 @@ Mode=Off
 
 function Read-ModIni {
     param([string]$Path)
-    $vals = @{ Optimized = 2; MaxGeneratedFrames = 3; Preset = 'Auto'; Level = 1 }
+    $vals = @{ Optimized = 1; MaxGeneratedFrames = 3; Preset = 'A'; Level = 1 }
     if (-not (Test-Path -LiteralPath $Path)) { return $vals }
     foreach ($line in (Get-Content -LiteralPath $Path)) {
         if ($line -match '^\s*;') { continue }
@@ -1484,10 +1484,10 @@ $cboProxy = New-PanelCombo -Y 28 -Items $Script:ProxyNames
 $cboFrames = New-PanelCombo -Y 60 -Items @('1 - up to 2X', '2 - up to 3X', '3 - up to 4X (default)', '4 - up to 5X', '5 - up to 6X')
 
 [void](New-PanelLabel -Text 'Kernels' -Y 92)
-$cboRouter = New-PanelCombo -Y 92 -Items @('2 - optimized+ (default)', '1 - optimized', '0 - stock')
+$cboRouter = New-PanelCombo -Y 92 -Items @('2 - optimized+', '1 - optimized (default)', '0 - stock')
 
 [void](New-PanelLabel -Text 'DLSS-G preset' -Y 124)
-$cboKernel = New-PanelCombo -Y 124 -Items @('Auto (default)', 'A - UI recomposition off', 'B - UI recomposition on', 'C - FG Lite (faster)')
+$cboKernel = New-PanelCombo -Y 124 -Items @('A - UI recomposition off (default)', 'B - UI recomposition on', 'C - FG Lite (faster)')
 
 [void](New-PanelLabel -Text 'Logging' -Y 188)
 $cboLog = New-PanelCombo -Y 188 -Items @('0 - off', '1 - errors (default)', '2 - diagnostics', '3 - verbose')
@@ -1655,7 +1655,7 @@ function Update-DetailPanel {
     $ini = Read-ModIni -Path (Join-Path (Get-ModInstallDir -Game $g) $Script:IniName)
     $cboFrames.SelectedIndex = [Math]::Min([Math]::Max($ini.MaxGeneratedFrames - 1, 0), 4)   # 2X..6X
     $cboRouter.SelectedIndex = switch ([int]$ini.Optimized) { 2 { 0 } 1 { 1 } 0 { 2 } default { 0 } }   # 2/1/0
-    $cboKernel.SelectedIndex = switch ("$($ini.Preset)".ToUpper()) { 'A' { 1 } 'B' { 2 } 'C' { 3 } default { 0 } }
+    $cboKernel.SelectedIndex = switch ("$($ini.Preset)".ToUpper()) { 'A' { 0 } 'B' { 1 } 'C' { 2 } default { 0 } }
     $cboLog.SelectedIndex    = [Math]::Min([Math]::Max($ini.Level, 0), 3)
 
     $exeName = if ($g.RenderExe) { Split-Path -Leaf $g.RenderExe } else { '(none found)' }
@@ -1700,7 +1700,7 @@ function Update-DetailPanel {
 }
 
 function Get-UiIniValues {
-    $preset = switch ($cboKernel.SelectedIndex) { 1 { 'A' } 2 { 'B' } 3 { 'C' } default { 'Auto' } }
+    $preset = switch ($cboKernel.SelectedIndex) { 0 { 'A' } 1 { 'B' } 2 { 'C' } default { 'A' } }
     $opt    = switch ($cboRouter.SelectedIndex) { 0 { 2 } 1 { 1 } 2 { 0 } default { 2 } }
     return [ordered]@{
         Optimized          = $opt
