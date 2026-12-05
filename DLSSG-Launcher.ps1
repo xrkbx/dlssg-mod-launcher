@@ -40,6 +40,7 @@ $Script:Games    = @()
 $Script:LogBox   = $null
 $Script:GpuName  = 'unknown'
 $Script:GpuRoute = 'SM86'
+$Script:DriverMajor = 0   # NVIDIA driver number (e.g. 616 for 616.92); 0 = unknown
 
 # ---------------------------------------------------------------- helpers
 
@@ -198,6 +199,7 @@ function Initialize-Gpu {
         if ($raw.Length -ge 5) {
             $tail = $raw.Substring($raw.Length - 5)
             $Script:GpuName = '{0}  (driver {1}.{2})' -f $card.Name, $tail.Substring(0, 3), $tail.Substring(3)
+            $Script:DriverMajor = [int]$tail.Substring(0, 3)
         }
     }
 
@@ -776,14 +778,49 @@ function Test-ModSource {
 }
 
 function Get-ModReleaseAsset {
-    # Returns the download URL of the latest release's x64 zip asset, or $null.
+    # Finds the latest release's x64 zip. The GitHub API is rate limited for anonymous
+    # callers (HTTP 403), so fall back to the plain web pages, which are not:
+    #   /releases/latest redirects to /releases/tag/<tag>, and
+    #   /releases/expanded_assets/<tag> lists the zip and its .sha256 sidecar.
+    # Returns Url / Tag / Size / ShaUrl, or $null if neither path works.
+    $repo = 'sdli1995/dlssg_for_sm86'
+
+    # 1. API (gives size directly)
     try {
         $hdr = @{ 'User-Agent' = 'dlssg-launcher'; 'Accept' = 'application/vnd.github+json' }
         $rel = Invoke-RestMethod -Uri $Script:ModReleaseApi -Headers $hdr -TimeoutSec 60
         $asset = @($rel.assets | Where-Object { $_.name -match '\.zip$' -and $_.name -match 'x64|release' } | Select-Object -First 1)
         if ($asset.Count -eq 0) { $asset = @($rel.assets | Where-Object { $_.name -match '\.zip$' } | Select-Object -First 1) }
-        if ($asset.Count -gt 0) { return [pscustomobject]@{ Url = $asset[0].browser_download_url; Tag = $rel.tag_name; Size = $asset[0].size } }
-    } catch { Write-Log ('release lookup failed: {0}' -f $_.Exception.Message) 'warn' }
+        if ($asset.Count -gt 0) {
+            $sha = @($rel.assets | Where-Object { $_.name -eq ($asset[0].name + '.sha256') } | Select-Object -First 1)
+            return [pscustomobject]@{
+                Url = $asset[0].browser_download_url; Tag = $rel.tag_name; Size = $asset[0].size
+                ShaUrl = $(if ($sha.Count -gt 0) { $sha[0].browser_download_url } else { $null })
+            }
+        }
+    } catch { Write-Log ('release API unavailable ({0}), using the web pages instead' -f $_.Exception.Message) 'warn' }
+
+    # 2. web pages (no API, no rate limit)
+    try {
+        $resp = Invoke-WebRequest -Uri ('https://github.com/{0}/releases/latest' -f $repo) -UseBasicParsing -TimeoutSec 60 -Headers @{ 'User-Agent' = 'dlssg-launcher' }
+        $final = $null
+        if ($resp.BaseResponse.ResponseUri) { $final = $resp.BaseResponse.ResponseUri.AbsoluteUri }                         # Windows PowerShell 5.1
+        elseif ($resp.BaseResponse.RequestMessage) { $final = $resp.BaseResponse.RequestMessage.RequestUri.AbsoluteUri }    # PowerShell 7+
+        if ($final -notmatch '/releases/tag/([^/?#]+)') { throw 'could not resolve the latest release tag' }
+        $tag = $Matches[1]
+
+        $page = Invoke-WebRequest -Uri ('https://github.com/{0}/releases/expanded_assets/{1}' -f $repo, $tag) -UseBasicParsing -TimeoutSec 60 -Headers @{ 'User-Agent' = 'dlssg-launcher' }
+        $zips = @([regex]::Matches($page.Content, 'href="(/[^"]*/releases/download/[^"]*\.zip)"') | ForEach-Object { $_.Groups[1].Value })
+        if ($zips.Count -eq 0) { throw 'no zip asset listed on the release page' }
+        $zipPath = @($zips | Where-Object { $_ -match 'x64|release' } | Select-Object -First 1)
+        if ($zipPath.Count -eq 0) { $zipPath = @($zips[0]) }
+        $shaPath = @([regex]::Matches($page.Content, 'href="(' + [regex]::Escape($zipPath[0]) + '\.sha256)"') | ForEach-Object { $_.Groups[1].Value } | Select-Object -First 1)
+
+        return [pscustomobject]@{
+            Url = 'https://github.com' + $zipPath[0]; Tag = $tag; Size = 0
+            ShaUrl = $(if ($shaPath.Count -gt 0) { 'https://github.com' + $shaPath[0] } else { $null })
+        }
+    } catch { Write-Log ('release lookup failed: {0}' -f $_.Exception.Message) 'error' }
     return $null
 }
 
@@ -793,22 +830,34 @@ function Update-ModSource {
     try {
         $old = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
 
-        # 0.4.0+: the working runtime lives only in the release asset, not the git source.
+        # 0.4.x keeps the runtime only in the release asset; the git source zip has empty
+        # runtime folders and would install a mod that does nothing. So there is no
+        # source-zip fallback: if no release can be found, stop and say so.
         $asset = Get-ModReleaseAsset
-        $flat = $false
-        if ($asset) {
-            Write-Log ('downloading release {0} ({1:N0} MB) from GitHub' -f $asset.Tag, ($asset.Size / 1MB))
-            Invoke-WebRequest -Uri $asset.Url -OutFile $zip -UseBasicParsing -TimeoutSec 900
-            $flat = $true   # release zips extract flat (version.dll at the top level)
-        } else {
-            Write-Log 'release lookup unavailable, falling back to source zip' 'warn'
-            Invoke-WebRequest -Uri $Script:ModZipUrl -OutFile $zip -UseBasicParsing -TimeoutSec 600
-        }
+        if (-not $asset) { throw 'could not find the latest release (GitHub unreachable or rate limited). Nothing was changed; try again later.' }
+
+        if ($asset.Size -gt 0) { Write-Log ('downloading release {0} ({1:N0} MB) from GitHub' -f $asset.Tag, ($asset.Size / 1MB)) }
+        else                   { Write-Log ('downloading release {0} from GitHub' -f $asset.Tag) }
+        Invoke-WebRequest -Uri $asset.Url -OutFile $zip -UseBasicParsing -TimeoutSec 1800 -Headers @{ 'User-Agent' = 'dlssg-launcher' }
         $ProgressPreference = $old
         Write-Log ('downloaded {0:N1} MB' -f ((Get-Item -LiteralPath $zip).Length / 1MB))
 
+        # verify against the published SHA256 when there is one
+        if ($asset.ShaUrl) {
+            try {
+                $shaTxt = (Invoke-WebRequest -Uri $asset.ShaUrl -UseBasicParsing -TimeoutSec 60 -Headers @{ 'User-Agent' = 'dlssg-launcher' }).Content
+                if ($shaTxt -is [byte[]]) { $shaTxt = [System.Text.Encoding]::UTF8.GetString($shaTxt) }
+                if ($shaTxt -match '([A-Fa-f0-9]{64})') {
+                    $want = $Matches[1]
+                    $got  = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash
+                    if ($got -ine $want) { throw ('SHA256 mismatch (expected {0}, got {1}); download rejected' -f $want.Substring(0, 12), $got.Substring(0, 12)) }
+                    Write-Log '  SHA256 verified against the release checksum'
+                }
+            } catch [System.Net.WebException] { Write-Log ('  could not fetch the checksum file, continuing unverified: {0}' -f $_.Exception.Message) 'warn' }
+        } else { Write-Log '  no checksum file published for this release, continuing unverified' 'warn' }
+
         Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
-        # locate the folder that actually holds version.dll (flat release vs inner source folder)
+        # locate the folder that actually holds version.dll (release zips extract flat)
         $srcDir = $tmp
         if (-not (Test-Path -LiteralPath (Join-Path $srcDir 'version.dll'))) {
             $found = @(Get-ChildItem -LiteralPath $tmp -Recurse -Depth 2 -File -Filter 'version.dll' -ErrorAction SilentlyContinue | Select-Object -First 1)
@@ -816,17 +865,21 @@ function Update-ModSource {
             $srcDir = Split-Path -Parent $found[0].FullName
         }
 
+        # validate BEFORE touching the working package: the runtime dir must have real files
+        $rt = Join-Path $srcDir $Script:ModRuntimeDir
+        $rtFiles = if (Test-Path -LiteralPath $rt) { @(Get-ChildItem -LiteralPath $rt -Recurse -File -ErrorAction SilentlyContinue).Count } else { 0 }
+        if ($rtFiles -eq 0) { throw ('downloaded package has no {0}\ runtime files, so it would install a mod that does nothing. Your current package was left untouched.' -f $Script:ModRuntimeDir) }
+
         if (Test-Path -LiteralPath $Script:ModSrc) {
             $keep = '{0}.old_{1}' -f $Script:ModSrc, (Get-Date -Format 'yyyyMMdd-HHmmss')
             Move-Item -LiteralPath $Script:ModSrc -Destination $keep
             Write-Log ('previous package moved to {0}' -f (Split-Path -Leaf $keep))
         }
         Move-Item -LiteralPath $srcDir -Destination $Script:ModSrc
-        $hasRuntime = Test-Path -LiteralPath (Join-Path $Script:ModSrc $Script:ModRuntimeDir)
-        Write-Log ('mod package updated to {0} (runtime dir: {1})' -f (Get-ModVersion), $(if ($hasRuntime) { 'present' } else { 'MISSING - 0.4.0 needs it' }))
+        Write-Log ('mod package updated to {0} ({1} runtime files)' -f (Get-ModVersion), $rtFiles)
         return $true
     } catch {
-        Write-Log ('download failed: {0}' -f $_.Exception.Message) 'error'
+        Write-Log ('update failed: {0}' -f $_.Exception.Message) 'error'
         return $false
     } finally {
         foreach ($p in @($zip, $tmp)) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue } }
@@ -845,62 +898,80 @@ function Get-ModVersion {
 # ---------------------------------------------------------------- ini
 
 function New-ModIni {
-    # dlssg_for_sm86 0.4.x factory schema. Optimized/Preset moved to [DLSSG];
-    # [FrameGeneration] gained Engine. RTX 20/30 auto-detect the kernel family.
-    param([int]$Optimized, [int]$MaxGeneratedFrames, [string]$Preset, [int]$LogLevel)
+    # dlssg_for_sm86 0.4.3 factory schema. The mod validates strictly: an unknown value
+    # logs configuration_invalid and DISABLES that feature, so every value here is
+    # whitelisted rather than passed through.
+    param(
+        [ValidateSet(0, 1, 2, 3)][int]$Optimized = 1,
+        [ValidateRange(1, 5)][int]$MaxGeneratedFrames = 3,
+        [ValidateSet('A', 'B', 'C')][string]$Preset = 'A',
+        [ValidateSet('Off', 'Auto-INT8', 'Auto-PERF')][string]$SrMode = 'Off',
+        [ValidateSet('Off', 'Mixed', 'Performance')][string]$RrMode = 'Off',
+        [ValidateRange(0, 3)][int]$LogLevel = 1
+    )
     return @"
 ; DLSSG SM86 $(Get-ModVersion). Restart the game after changing this file.
 ; Written by DLSSG-Launcher.ps1 on $(Get-Date -Format 'yyyy-MM-dd HH:mm')
 [General]
-; 1 = frame generation on (bundled Ampere-optimized DLSS-G runtime); 0 = off.
+; 1 = frame generation on, 0 = off (SR / RR below still work with 0).
 Enabled=1
 
 [FrameGeneration]
-; Frame-gen engine. DLSS = NVIDIA DLSS-G (this project's core feature).
+; DLSS = NVIDIA DLSS-G (default). XeSS = Intel XeSS-FG (2X-4X only).
 Engine=DLSS
-; Multiplier ceiling: 1=2X, 2=3X, 3=4X (default), 4=5X, 5=6X. 5/6X need a game whose
-; plugin supports Dynamic MFG; the game requests the actual count within this.
+; Generated frames per real frame: 1=2X, 2=3X, 3=4X (default), 4=5X, 5=6X (DLSS only).
+; The game requests the actual count within this ceiling.
 MaxGeneratedFrames=$MaxGeneratedFrames
 
 [DLSSG]
-; Kernels: 1 = optimized (factory, bit-identical to stock); 2 = optimized+ (adds lossy
-; image kernels, no visible difference); 0 = stock numerics.
+; 0=stock, 1=bit-exact accel (default), 2=+lossy image kernels, 3=max lossy speed.
 Optimized=$Optimized
-; DLSS-G preset (A / B / C; factory A). A = UI recomposition off.
-; B = force it on (only where the game supplies a HUD-less image + UI plane).
-; C = FG Lite (about -30..-46% GPU time per generated frame, slightly lower quality).
+; Quality (default, bit-exact) | Performance (INT8 2:4 sparse, lower VRAM).
+Mode=Quality
+; A=default, B=UI recomposition, C=FG Lite (faster, slightly softer HUD/edges).
 Preset=$Preset
 
 [XeSSFG]
+Mode=Quality
 FlowResolution=Middle
 UseHudless=Auto
 
-[Logging]
-; 0=off, 1=errors, 2=config/capability, 3=kernel/eval traces.
-Level=$LogLevel
-Directory=dlssg_sm86\logs
+[SuperResolution]
+; RTX 30 / 20 only. Off (default) | Auto-INT8 (Precision tier) | Auto-PERF (Performance tier).
+Mode=$SrMode
+
+[RayReconstruction]
+; RTX 30 / 20 only, driver >= 580. Off (default) | Mixed (Precision) | Performance.
+Mode=$RrMode
 
 [Runtime]
 Mode=Bundled
 
-[SuperResolution]
-; On = use this project's INT8 SR kernels for preset L/M modes (release-package files
-; required). Off by default; no preset is changed either way.
-Mode=Off
+[Logging]
+; 0=off, 1=errors, 2=info, 3=trace.
+Level=$LogLevel
+Directory=dlssg_sm86\logs
 "@
 }
 
 function Read-ModIni {
+    # Section-aware: "Mode" exists in several sections, so a bare key name is ambiguous.
     param([string]$Path)
-    $vals = @{ Optimized = 1; MaxGeneratedFrames = 3; Preset = 'A'; Level = 1 }
+    $vals = @{ Optimized = 1; MaxGeneratedFrames = 3; Preset = 'A'; SrMode = 'Off'; RrMode = 'Off'; Level = 1 }
     if (-not (Test-Path -LiteralPath $Path)) { return $vals }
+    $section = ''
     foreach ($line in (Get-Content -LiteralPath $Path)) {
         if ($line -match '^\s*;') { continue }
-        if ($line -match '^\s*([A-Za-z]+)\s*=\s*([^\s;]+)') {
-            $k = $Matches[1]; $v = $Matches[2]
-            if ($vals.ContainsKey($k)) {
-                if ($vals[$k] -is [int]) { $vals[$k] = [int]$v } else { $vals[$k] = $v }
-            }
+        if ($line -match '^\s*\[([^\]]+)\]') { $section = $Matches[1]; continue }
+        if ($line -notmatch '^\s*([A-Za-z]+)\s*=\s*([^\s;]+)') { continue }
+        $k = $Matches[1]; $v = $Matches[2]
+        switch ("$section|$k") {
+            'FrameGeneration|MaxGeneratedFrames' { $vals.MaxGeneratedFrames = [int]$v }
+            'DLSSG|Optimized'                    { $vals.Optimized = [int]$v }
+            'DLSSG|Preset'                       { $vals.Preset = $v }
+            'SuperResolution|Mode'               { $vals.SrMode = $v }
+            'RayReconstruction|Mode'             { $vals.RrMode = $v }
+            'Logging|Level'                      { $vals.Level = [int]$v }
         }
     }
     return $vals
@@ -1143,6 +1214,31 @@ function Get-ModInstallDir {
     return (Get-ModInstallDirInfo -Game $Game).Dir
 }
 
+$Script:ProxySigCache = @{}
+
+function Test-IsOurProxy {
+    # Is this DLL a build of THIS mod (any version)? Every release is signed "CN=DLSSG ...",
+    # whereas a size comparison against the current package fails the moment the layout
+    # changes (0.3.x was 29 MB, 0.4.x is under 1 MB) and a game's own files are never signed
+    # that way. Falls back to a size match against the package when the file is unsigned.
+    # Cached by path + size + timestamp so list refreshes stay fast on the 29 MB builds.
+    param([string]$Path, [string]$SourcePath)
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $fi  = Get-Item -LiteralPath $Path
+    $key = '{0}|{1}|{2}' -f $fi.FullName.ToLower(), $fi.Length, $fi.LastWriteTimeUtc.Ticks
+    if ($Script:ProxySigCache.ContainsKey($key)) { return $Script:ProxySigCache[$key] }
+    $ours = $false
+    try {
+        $sig = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+        if ($sig.SignerCertificate -and $sig.SignerCertificate.Subject -match 'DLSSG') { $ours = $true }
+    } catch { }
+    if (-not $ours -and $SourcePath -and (Test-Path -LiteralPath $SourcePath)) {
+        $ours = ($fi.Length -eq (Get-Item -LiteralPath $SourcePath).Length)
+    }
+    $Script:ProxySigCache[$key] = $ours
+    return $ours
+}
+
 function Get-InstallInfo {
     param($Game)
     $mf = Get-ManifestPath -Game $Game
@@ -1155,14 +1251,11 @@ function Get-InstallInfo {
             }
         } catch { }
     }
-    # fall back to a size match against our own package (checks the DLL folder only, cheap)
+    # no manifest: look for one of our proxies by signature (checks the DLL folder only)
     foreach ($p in $Script:ProxyNames) {
         $tgt = Join-Path $Game.TargetDir $p
-        $src = Get-ProxySourcePath -ProxyName $p
-        if ((Test-Path -LiteralPath $tgt) -and (Test-Path -LiteralPath $src)) {
-            if ((Get-Item -LiteralPath $tgt).Length -eq (Get-Item -LiteralPath $src).Length) {
-                return [pscustomobject]@{ Installed = $true; Proxy = $p; ModVersion = 'unknown'; When = 'unknown'; BackupDir = $null; ModDir = $Game.TargetDir }
-            }
+        if ((Test-Path -LiteralPath $tgt) -and (Test-IsOurProxy -Path $tgt -SourcePath (Get-ProxySourcePath -ProxyName $p))) {
+            return [pscustomobject]@{ Installed = $true; Proxy = $p; ModVersion = 'unknown'; When = 'unknown'; BackupDir = $null; ModDir = $Game.TargetDir }
         }
     }
     return [pscustomobject]@{ Installed = $false; Proxy = $null; ModVersion = $null; When = $null; BackupDir = $null; ModDir = $null }
@@ -1267,7 +1360,7 @@ function Install-Mod {
     foreach ($p in $Script:ProxyNames) {
         $tp = Join-Path $modDir $p
         $sp = Get-ProxySourcePath -ProxyName $p
-        if ((Test-Path -LiteralPath $tp) -and (Test-Path -LiteralPath $sp) -and ((Get-Item -LiteralPath $tp).Length -eq (Get-Item -LiteralPath $sp).Length)) { $ourExisting += $p }
+        if ((Test-Path -LiteralPath $tp) -and (Test-IsOurProxy -Path $tp -SourcePath $sp)) { $ourExisting += $p }
     }
     $dupes = @($ourExisting | Where-Object { $_ -ne $Proxy })
     if ($dupes.Count -gt 0) {
@@ -1316,11 +1409,13 @@ function Install-Mod {
         }
 
         $ini = New-ModIni -Optimized $IniValues.Optimized -MaxGeneratedFrames $IniValues.MaxGeneratedFrames `
-                          -Preset $IniValues.Preset -LogLevel $IniValues.Level
+                          -Preset $IniValues.Preset -SrMode $IniValues.SrMode -RrMode $IniValues.RrMode `
+                          -LogLevel $IniValues.Level
         $ini | Set-Content -LiteralPath (Join-Path $modDir $Script:IniName) -Encoding ascii
         $mult = @('2X','3X','4X','5X','6X')[[Math]::Min([Math]::Max($IniValues.MaxGeneratedFrames - 1, 0), 4)]
-        Write-Log ('  wrote {0} (up to {1}, Optimized={2}, Preset={3}, Log={4})' -f `
-                   $Script:IniName, $mult, $IniValues.Optimized, $IniValues.Preset, $IniValues.Level)
+        Write-Log ('  wrote {0} (FG up to {1}, Optimized={2}, Preset={3}, SR={4}, RR={5}, Log={6})' -f `
+                   $Script:IniName, $mult, $IniValues.Optimized, $IniValues.Preset, `
+                   $IniValues.SrMode, $IniValues.RrMode, $IniValues.Level)
 
         $manifest = [ordered]@{
             game        = $Game.Name
@@ -1363,7 +1458,7 @@ function Uninstall-Mod {
             # only delete a DLL that is genuinely ours
             $isOurs = $false
             if ($info.Proxy -eq $p) { $isOurs = $true }
-            elseif ((Test-Path -LiteralPath $src) -and ((Get-Item -LiteralPath $tgt).Length -eq (Get-Item -LiteralPath $src).Length)) { $isOurs = $true }
+            elseif (Test-IsOurProxy -Path $tgt -SourcePath $src) { $isOurs = $true }
             if ($isOurs) { Remove-Item -LiteralPath $tgt -Force; $removed.Add($p); Write-Log ('  removed {0}' -f $p) }
         }
 
@@ -1477,24 +1572,36 @@ function New-PanelCombo {
     return $c
 }
 
-[void](New-PanelLabel -Text 'Proxy DLL' -Y 28)
-$cboProxy = New-PanelCombo -Y 28 -Items $Script:ProxyNames
+# Combo index <-> INI value maps. The order of the items below must match these arrays.
+$Script:OptValues = @(1, 2, 3, 0)                       # Kernels (the DLSS-G "Optimized" key)
+$Script:PresetValues = @('A', 'B', 'C')                 # DLSS-G preset
+$Script:SrValues = @('Off', 'Auto-INT8', 'Auto-PERF')   # Super Resolution mode
+$Script:RrValues = @('Off', 'Mixed', 'Performance')     # Ray Reconstruction mode
 
-[void](New-PanelLabel -Text 'Max multiplier' -Y 60)
-$cboFrames = New-PanelCombo -Y 60 -Items @('1 - up to 2X', '2 - up to 3X', '3 - up to 4X (default)', '4 - up to 5X', '5 - up to 6X')
+[void](New-PanelLabel -Text 'Proxy DLL' -Y 22)
+$cboProxy = New-PanelCombo -Y 22 -Items $Script:ProxyNames
 
-[void](New-PanelLabel -Text 'Kernels' -Y 92)
-$cboRouter = New-PanelCombo -Y 92 -Items @('2 - optimized+', '1 - optimized (default)', '0 - stock')
+[void](New-PanelLabel -Text 'Max multiplier' -Y 50)
+$cboFrames = New-PanelCombo -Y 50 -Items @('1 - up to 2X', '2 - up to 3X', '3 - up to 4X (default)', '4 - up to 5X', '5 - up to 6X')
 
-[void](New-PanelLabel -Text 'DLSS-G preset' -Y 124)
-$cboKernel = New-PanelCombo -Y 124 -Items @('A - UI recomposition off (default)', 'B - UI recomposition on', 'C - FG Lite (faster)')
+[void](New-PanelLabel -Text 'FG kernels' -Y 78)
+$cboRouter = New-PanelCombo -Y 78 -Items @('1 - bit-exact (default)', '2 - + lossy image kernels', '3 - max lossy speed', '0 - stock')
 
-[void](New-PanelLabel -Text 'Logging' -Y 188)
-$cboLog = New-PanelCombo -Y 188 -Items @('0 - off', '1 - errors (default)', '2 - diagnostics', '3 - verbose')
+[void](New-PanelLabel -Text 'DLSS-G preset' -Y 106)
+$cboKernel = New-PanelCombo -Y 106 -Items @('A - default', 'B - UI recomposition', 'C - FG Lite (faster)')
+
+[void](New-PanelLabel -Text 'Super Resolution' -Y 134)
+$cboSr = New-PanelCombo -Y 134 -Items @('Off (default)', 'Precision (INT8, near-lossless)', 'Performance (INT8 sparse, fastest)')
+
+[void](New-PanelLabel -Text 'Ray Reconstruction' -Y 162)
+$cboRr = New-PanelCombo -Y 162 -Items @('Off (default)', 'Precision (Mixed)', 'Performance')
+
+[void](New-PanelLabel -Text 'Logging' -Y 190)
+$cboLog = New-PanelCombo -Y 190 -Items @('0 - off', '1 - errors (default)', '2 - info', '3 - trace')
 
 $lblDetail = New-Object System.Windows.Forms.Label
-$lblDetail.Location = New-Object System.Drawing.Point(14, 224)
-$lblDetail.Size = New-Object System.Drawing.Size(390, 160)
+$lblDetail.Location = New-Object System.Drawing.Point(14, 222)
+$lblDetail.Size = New-Object System.Drawing.Size(390, 170)
 $lblDetail.Text = 'Select a game.'
 $panel.Controls.Add($lblDetail)
 
@@ -1654,8 +1761,10 @@ function Update-DetailPanel {
 
     $ini = Read-ModIni -Path (Join-Path (Get-ModInstallDir -Game $g) $Script:IniName)
     $cboFrames.SelectedIndex = [Math]::Min([Math]::Max($ini.MaxGeneratedFrames - 1, 0), 4)   # 2X..6X
-    $cboRouter.SelectedIndex = switch ([int]$ini.Optimized) { 2 { 0 } 1 { 1 } 0 { 2 } default { 0 } }   # 2/1/0
-    $cboKernel.SelectedIndex = switch ("$($ini.Preset)".ToUpper()) { 'A' { 0 } 'B' { 1 } 'C' { 2 } default { 0 } }
+    $cboRouter.SelectedIndex = Get-ComboIndex -Values $Script:OptValues    -Value $ini.Optimized
+    $cboKernel.SelectedIndex = Get-ComboIndex -Values $Script:PresetValues -Value $ini.Preset
+    $cboSr.SelectedIndex     = Get-ComboIndex -Values $Script:SrValues     -Value $ini.SrMode
+    $cboRr.SelectedIndex     = Get-ComboIndex -Values $Script:RrValues     -Value $ini.RrMode
     $cboLog.SelectedIndex    = [Math]::Min([Math]::Max($ini.Level, 0), 3)
 
     $exeName = if ($g.RenderExe) { Split-Path -Leaf $g.RenderExe } else { '(none found)' }
@@ -1699,14 +1808,25 @@ function Update-DetailPanel {
     $btnRename.Enabled      = $true
 }
 
+function Get-ComboIndex {
+    # Index of $Value in $Values (case-insensitive), or 0 (the default entry) if absent.
+    param($Values, $Value)
+    for ($i = 0; $i -lt @($Values).Count; $i++) { if ("$($Values[$i])" -ieq "$Value") { return $i } }
+    return 0
+}
+
 function Get-UiIniValues {
-    $preset = switch ($cboKernel.SelectedIndex) { 0 { 'A' } 1 { 'B' } 2 { 'C' } default { 'A' } }
-    $opt    = switch ($cboRouter.SelectedIndex) { 0 { 2 } 1 { 1 } 2 { 0 } default { 2 } }
+    # Index-based, never parses combo text: a combo with nothing selected (-1) falls back
+    # to the factory default instead of throwing.
+    $frames = if ($cboFrames.SelectedIndex -ge 0) { $cboFrames.SelectedIndex } else { 2 }   # item i = (i+1) generated frames; default 4X
+    $level  = if ($cboLog.SelectedIndex -ge 0)    { $cboLog.SelectedIndex }    else { 1 }   # item i = level i; default errors
     return [ordered]@{
-        Optimized          = $opt
-        MaxGeneratedFrames = [int]([string]$cboFrames.SelectedItem).Substring(0, 1)
-        Preset             = $preset
-        Level              = [int]([string]$cboLog.SelectedItem).Substring(0, 1)
+        Optimized          = $Script:OptValues[[Math]::Max($cboRouter.SelectedIndex, 0)]
+        MaxGeneratedFrames = $frames + 1
+        Preset             = $Script:PresetValues[[Math]::Max($cboKernel.SelectedIndex, 0)]
+        SrMode             = $Script:SrValues[[Math]::Max($cboSr.SelectedIndex, 0)]
+        RrMode             = $Script:RrValues[[Math]::Max($cboRr.SelectedIndex, 0)]
+        Level              = $level
     }
 }
 
@@ -1918,6 +2038,20 @@ $btnInstall.Add_Click({
         if (-not (Confirm-Action ("5X/6X needs a recent mod build (v0.3.x or newer). Your package looks older, so this may fall back to 4X.`n`nUpdate the mod first (Update mod button), or continue anyway?") '6X needs a newer build')) { return }
     }
 
+    # Super Resolution / Ray Reconstruction acceleration arrived in the 0.4.x line; the INI
+    # we write is the 0.4.3 schema. An older package would reject those values.
+    if (($vals.SrMode -ne 'Off' -or $vals.RrMode -ne 'Off')) {
+        $pv = $null; try { $pv = [version](Get-ModVersion) } catch { }
+        if ($pv -and $pv -lt [version]'0.4.3') {
+            if (-not (Confirm-Action ("Super Resolution / Ray Reconstruction acceleration needs mod v0.4.3 or newer. Your package is v{0}, which would reject these settings and leave them off.`n`nUpdate the mod first (Update mod button), or continue anyway?" -f $pv) 'Needs a newer mod build')) { return }
+        }
+    }
+    if ($vals.RrMode -ne 'Off' -and $Script:DriverMajor -gt 0 -and $Script:DriverMajor -lt 580) {
+        if (-not (Confirm-Action ("Ray Reconstruction acceleration needs NVIDIA driver 580 or newer. Yours is {0}, so it will not activate.`n`nContinue anyway?" -f $Script:DriverMajor) 'Driver too old for RR')) { return }
+    }
+    $srLabel = @('Off', 'Precision', 'Performance')[[Math]::Max([Array]::IndexOf($Script:SrValues, $vals.SrMode), 0)]
+    $rrLabel = @('Off', 'Precision', 'Performance')[[Math]::Max([Array]::IndexOf($Script:RrValues, $vals.RrMode), 0)]
+
     # Work out where the proxy must go (next to the render exe) and let the user confirm
     # or override it, since no auto-detect is perfect for every game.
     $info = Get-ModInstallDirInfo -Game $g
@@ -1928,8 +2062,8 @@ $btnInstall.Add_Click({
         default  { '' }
     }
     $dllNote = if ($info.Dir -ne $g.TargetDir) { "`n(DLSS DLLs stay in {0})" -f $g.TargetDir } else { '' }
-    $msg = ("Install folder (next to the render exe):`n{0}`n`nBased on: {1}   [{2}, {3} confidence]{4}{5}`n`nProxy: {6}   Frame Gen: up to {7}`nAnything overwritten is backed up first. Close the game.`n`nYes = install here    No = pick a different folder    Cancel = abort" -f `
-            $info.Dir, $exeName, $info.Engine, $info.Confidence, $dllNote, $warn, $proxy, $multLabel)
+    $msg = ("Install folder (next to the render exe):`n{0}`n`nBased on: {1}   [{2}, {3} confidence]{4}{5}`n`nProxy: {6}   Frame Gen: up to {7}`nSuper Resolution: {8}   Ray Reconstruction: {9}`nAnything overwritten is backed up first. Close the game.`n`nYes = install here    No = pick a different folder    Cancel = abort" -f `
+            $info.Dir, $exeName, $info.Engine, $info.Confidence, $dllNote, $warn, $proxy, $multLabel, $srLabel, $rrLabel)
     $res = [System.Windows.Forms.MessageBox]::Show($msg, 'Confirm install folder', 'YesNoCancel', 'Question')
     if ($res -eq 'Cancel') { return }
     if ($res -eq 'No') {

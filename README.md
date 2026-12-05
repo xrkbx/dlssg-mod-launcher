@@ -19,6 +19,7 @@ Built for RTX 20 and 30 series cards (Turing / Ampere) that do not have native D
 ## Features
 
 - **Frame Gen multiplier up to 6X** (2X / 3X / 4X / 5X / 6X), following the mod's current `dlssg_for_sm86` build (0.4.x), where the game's own plugin supports it. RTX 20 series (Turing) is supported by the same mod build. The launcher installs the full runtime (`version.dll` plus the `dlssg_sm86\` directory the 0.4.x build requires) from the official release package.
+- **Super Resolution and Ray Reconstruction acceleration** (needs mod 0.4.3 or newer, RTX 20 / 30): pick **Off**, **Precision** (INT8, near-lossless) or **Performance** (INT8 sparse, fastest) per game. Both default to Off, matching the mod's factory settings. Ray Reconstruction needs NVIDIA driver 580 or newer; the launcher warns if yours is older. The Performance tier trades some fidelity for speed (the mod's author notes rare visual glitches are possible), so Precision is the safe fallback. Speedup figures are the mod author's measurements, not this launcher's.
 - **Multi-launcher + all-drive scanning** with an optional deep scan and custom search folders.
 - **Engine-aware install-folder detection** (Unreal, Unity, RED/Cyberpunk-style, and a best-guess fallback) with a confidence rating and a confirm-or-override step before anything is written.
 - **One row per game**, even when a game splits its DLSS DLLs across separate `DLSS` and `Streamline` folders (common on Unreal Engine titles).
@@ -50,7 +51,8 @@ The launcher never installs into a game without you confirming the target folder
 - **Backups** of each game's original DLSS DLLs and of any file about to be overwritten. Full uninstall and restore.
 - **No double-install**: it detects if the mod is already present under any proxy name and refuses to add a second copy (which would crash the game).
 - **Anti-cheat block**: refuses to install into games that ship BattlEye / Easy Anti-Cheat.
-- **Verified downloads**: auto-downloaded DLLs are checked against the source manifest's MD5 hashes.
+- **Verified downloads**: auto-downloaded DLLs are checked against the source manifest's MD5 hashes, and the mod package is checked against the SHA256 published with its release. A package without real runtime files is rejected before your working copy is touched, so a bad download can never replace a good install.
+- **Upgrades from older mod builds**: an older build of the mod (including the pre-0.4 single-file builds) is recognized by its signature and replaced cleanly, with the old files backed up. Other mods' proxy DLLs are never touched.
 
 ## How it picks the install folder
 
